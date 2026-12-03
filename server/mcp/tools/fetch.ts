@@ -33,6 +33,23 @@ const SELF_TOKENS = new Set(["self", "me", "current_user"]);
 const DEFAULT_TEXT_LIMIT = 16_000;
 
 /**
+ * Image types that MCP clients commonly render as image content. SVG is
+ * excluded as it is a document format rather than a raster image.
+ */
+const INLINE_IMAGE_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+]);
+
+/**
+ * The largest image, in bytes, returned inline. Base64 adds a third, which
+ * keeps the result under the 5 MB image limit common to MCP clients.
+ */
+const MAX_INLINE_IMAGE_BYTES = 3_750_000;
+
+/**
  * Returns one page of a long text. The page ends after a line break where
  * possible so that a markdown line is not split between pages, and never
  * splits a surrogate pair.
@@ -135,7 +152,7 @@ export function fetchTool(server: McpServer, scopes: string[]) {
     {
       title: "Fetch",
       description:
-        'Fetches a document, collection, user, attachment, or template by type and ID. When fetching a collection the response includes the full hierarchical document tree. For users, "current_user" can be used as the ID to get the authenticated user. For attachments, the response includes a short-lived signed URL that can be used to download the file contents directly. For templates, the response includes the template body as markdown. Document and template text is returned in pages: when the response includes nextOffset, call fetch again with offset set to that value to read the next page.',
+        'Fetches a document, collection, user, attachment, or template by type and ID. When fetching a collection the response includes the full hierarchical document tree. For users, "current_user" can be used as the ID to get the authenticated user. For attachments, the response includes a short-lived signed URL that can be used to download the file contents directly; PNG, JPEG, GIF and WebP images up to 3.75 MB are also returned inline as image content, so they can be viewed without network access to the storage host. For templates, the response includes the template body as markdown. Document and template text is returned in pages: when the response includes nextOffset, call fetch again with offset set to that value to read the next page.',
       annotations: {
         destructiveHint: false,
         idempotentHint: true,
@@ -275,13 +292,42 @@ export function fetchTool(server: McpServer, scopes: string[]) {
               throw AuthorizationError();
             }
 
-            return success({
+            const metadata = {
               id: attachment.id,
               name: attachment.name,
               contentType: attachment.contentType,
               size: attachment.size,
               signedUrl: await attachment.signedUrl,
-            });
+            };
+
+            if (
+              !INLINE_IMAGE_TYPES.has(attachment.contentType) ||
+              Number(attachment.size) > MAX_INLINE_IMAGE_BYTES
+            ) {
+              return success(metadata);
+            }
+
+            let buffer: Buffer;
+            try {
+              buffer = await attachment.buffer;
+            } catch {
+              // The signed URL is still usable when storage cannot be read here.
+              return success(metadata);
+            }
+            if (buffer.length > MAX_INLINE_IMAGE_BYTES) {
+              return success(metadata);
+            }
+
+            return {
+              content: [
+                { type: "text" as const, text: JSON.stringify(metadata) },
+                {
+                  type: "image" as const,
+                  data: buffer.toString("base64"),
+                  mimeType: attachment.contentType,
+                },
+              ],
+            } satisfies CallToolResult;
           }
 
           case "template": {

@@ -1,4 +1,7 @@
+import { vi } from "vitest";
+import FileStorage from "@server/storage/files";
 import {
+  buildAttachment,
   buildCollection,
   buildComment,
   buildDocument,
@@ -359,5 +362,119 @@ describe("fetch", () => {
 
     expect(second!.result!.content![1].text).toEqual("😀");
     expect(secondMetadata.nextOffset).toEqual(101);
+  });
+
+  describe("attachment", () => {
+    const png = Buffer.from("89504e470d0a1a0a", "hex");
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("returns a small image inline alongside its metadata", async () => {
+      const { user, accessToken } = await buildOAuthUser();
+      const attachment = await buildAttachment({
+        teamId: user.teamId,
+        userId: user.id,
+        contentType: "image/png",
+        size: png.length,
+      });
+      vi.spyOn(FileStorage, "getFileBuffer").mockResolvedValue(png);
+
+      const res = await callMcpTool(server, accessToken, "fetch", {
+        resource: "attachment",
+        id: attachment.id,
+      });
+
+      const content = res?.result?.content ?? [];
+      expect(content.length).toEqual(2);
+      const metadata = JSON.parse(content[0].text ?? "{}");
+      expect(metadata.id).toEqual(attachment.id);
+      expect(metadata.signedUrl).toBeDefined();
+      expect(content[1]).toEqual({
+        type: "image",
+        data: png.toString("base64"),
+        mimeType: "image/png",
+      });
+    });
+
+    it("returns only metadata for an image over the size limit", async () => {
+      const { user, accessToken } = await buildOAuthUser();
+      const attachment = await buildAttachment({
+        teamId: user.teamId,
+        userId: user.id,
+        contentType: "image/png",
+        size: 10_000_000,
+      });
+      const spy = vi.spyOn(FileStorage, "getFileBuffer");
+
+      const res = await callMcpTool(server, accessToken, "fetch", {
+        resource: "attachment",
+        id: attachment.id,
+      });
+
+      const content = res?.result?.content ?? [];
+      expect(content.length).toEqual(1);
+      expect(JSON.parse(content[0].text ?? "{}").signedUrl).toBeDefined();
+      expect(spy).not.toHaveBeenCalled();
+    });
+
+    it("returns only metadata for a non-image attachment", async () => {
+      const { user, accessToken } = await buildOAuthUser();
+      const attachment = await buildAttachment({
+        teamId: user.teamId,
+        userId: user.id,
+        contentType: "application/pdf",
+        size: 100,
+      });
+      const spy = vi.spyOn(FileStorage, "getFileBuffer");
+
+      const res = await callMcpTool(server, accessToken, "fetch", {
+        resource: "attachment",
+        id: attachment.id,
+      });
+
+      const content = res?.result?.content ?? [];
+      expect(content.length).toEqual(1);
+      expect(content[0].type).toEqual("text");
+      expect(spy).not.toHaveBeenCalled();
+    });
+
+    it("falls back to metadata when storage cannot be read", async () => {
+      const { user, accessToken } = await buildOAuthUser();
+      const attachment = await buildAttachment({
+        teamId: user.teamId,
+        userId: user.id,
+        contentType: "image/png",
+        size: png.length,
+      });
+      vi.spyOn(FileStorage, "getFileBuffer").mockRejectedValue(
+        new Error("storage unavailable")
+      );
+
+      const res = await callMcpTool(server, accessToken, "fetch", {
+        resource: "attachment",
+        id: attachment.id,
+      });
+
+      const content = res?.result?.content ?? [];
+      expect(res?.result?.isError).toBeFalsy();
+      expect(content.length).toEqual(1);
+      expect(JSON.parse(content[0].text ?? "{}").id).toEqual(attachment.id);
+    });
+
+    it("does not return an attachment from another workspace", async () => {
+      const { accessToken } = await buildOAuthUser();
+      const attachment = await buildAttachment();
+      const spy = vi.spyOn(FileStorage, "getFileBuffer");
+
+      const res = await callMcpTool(server, accessToken, "fetch", {
+        resource: "attachment",
+        id: attachment.id,
+      });
+
+      expect(res?.result?.isError).toBe(true);
+      expect(spy).not.toHaveBeenCalled();
+    });
   });
 });
